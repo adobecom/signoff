@@ -302,42 +302,66 @@ jobs:
             https://api.github.com/repos/${{ github.repository }}/actions/workflows/analyze-logs.yml/dispatches \
             -d "{\"ref\":\"${{ github.ref_name }}\",\"inputs\":{\"run_url\":\"${RUN_URL}\",\"jira_issue_key\":\"\",\"jira_project\":\"${{ steps.jira-routing.outputs.project }}\",\"jira_assignee\":\"${{ steps.jira-routing.outputs.assignee }}\",\"jira_cc\":\"${{ steps.jira-routing.outputs.cc }}\",\"jira_team\":\"${{ steps.jira-routing.outputs.team }}\",\"slack_channel_jira\":\"#loot-loaders-tests\",\"slack_channel_alert\":\"#loot-loaders-tests\"}}"
 
+      # Replaces the old raw-curl + heredoc step. That step interpolated the multi-line
+      # error detail straight into a hand-built JSON body; raw newlines inside a JSON
+      # string are invalid, so on any real failure Slack answered 400 — and with no
+      # --fail on curl the step exited 0, so failed monitors could go completely
+      # unannounced while the job still looked green. This version builds the payload
+      # with JSON.stringify (safe escaping for any detail text) and fails the step
+      # loudly if the webhook rejects it. Channel, username, title, and faulty-mode
+      # behavior are unchanged. (vars.PA_CORE_FAULTY_MODE is pre-existing/shared —
+      # kept as-is to keep this patch minimal.)
       - name: Slack — Failure + CSO recommendation
         if: steps.should-run.outputs.skip != 'true' && failure()
-        run: |
-          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          DETAIL="${{ steps.errors.outputs.detail }}"
-
-          # Monitor failures always go to loot-loaders-tests.
-          # #acom-commerce-alerts is notified by the Jira pipeline only when a NEW ticket is created.
-          SLACK_CHANNEL="#loot-loaders-tests"
-          FAULTY_MODE="${{ vars.PA_CORE_FAULTY_MODE }}"
-          if [ "$FAULTY_MODE" = "true" ]; then
-            FAULTY_LABEL=" [Known Faulty]"
-            FAULTY_NOTE="\n⚠️ Running in FAULTY MODE - Known issue, reduced alerting."
-          else
-            FAULTY_LABEL=""
-            FAULTY_NOTE=""
-          fi
-
-          curl -X POST "${{ secrets.SLACK_WEBHOOK }}" \
-            -H "Content-Type: application/json" \
-            -d @- <<EOF
-          {
-            "channel": "${SLACK_CHANNEL}",
-            "username": "Lingo Monitor",
-            "icon_url": "https://github.com/actions.png?size=48",
-            "attachments": [
-              {
-                "color": "danger",
-                "title": "❌ Lingo Monitor FAILED${FAULTY_LABEL} — ${{ matrix.label }} ${{ matrix.pageLabel }}",
-                "text": "URL: ${{ env.TEST_URL }}\n\n${DETAIL}${FAULTY_NOTE}\n\n⚠️ *Lingo monitor (every 2h UTC; scheduled runs pause 24h after a failure — run workflow manually to retry sooner). If pricing or CTAs are affected, consider opening a CSO.*\n\nView run: ${RUN_URL}",
-                "mrkdwn_in": ["text"],
-                "footer": "adobecom/signoff"
-              }
-            ]
-          }
-          EOF
+        uses: actions/github-script@v7
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TEST_URL_VAL: ${{ env.TEST_URL }}
+          ERROR_DETAIL: ${{ steps.errors.outputs.detail }}
+          MATRIX_LABEL: ${{ matrix.label }}
+          PAGE_LABEL: ${{ matrix.pageLabel }}
+          FAULTY_MODE: ${{ vars.PA_CORE_FAULTY_MODE }}
+        with:
+          script: |
+            // Monitor failures always go to loot-loaders-tests.
+            // #acom-commerce-alerts is notified by the Jira pipeline only when a NEW ticket is created.
+            const faulty = process.env.FAULTY_MODE === 'true';
+            const faultyLabel = faulty ? ' [Known Faulty]' : '';
+            const faultyNote = faulty ? '\n⚠️ Running in FAULTY MODE - Known issue, reduced alerting.' : '';
+            const detail = process.env.ERROR_DETAIL || 'No structured error report found — check CI logs.';
+            const text = [
+              `URL: ${process.env.TEST_URL_VAL}`,
+              '',
+              `${detail}${faultyNote}`,
+              '',
+              '⚠️ *Lingo monitor (every 2h UTC; scheduled runs pause 24h after a failure — run workflow manually to retry sooner). If pricing or CTAs are affected, consider opening a CSO.*',
+              '',
+              `View run: ${process.env.RUN_URL}`,
+            ].join('\n');
+            const payload = {
+              channel: '#loot-loaders-tests',
+              username: 'Lingo Monitor',
+              icon_url: 'https://github.com/actions.png?size=48',
+              attachments: [
+                {
+                  color: 'danger',
+                  title: `❌ Lingo Monitor FAILED${faultyLabel} — ${process.env.MATRIX_LABEL} ${process.env.PAGE_LABEL}`,
+                  text,
+                  mrkdwn_in: ['text'],
+                  footer: 'adobecom/signoff',
+                },
+              ],
+            };
+            const res = await fetch(process.env.SLACK_WEBHOOK, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+              // Fail loudly — the old raw-curl step exited 0 on a rejected payload.
+              core.setFailed(`Slack webhook rejected the failure alert: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+            }
 
   # One Slack when scheduled monitors succeed after a failed completed run (avoids N matrix posts).
   recovery-slack:
@@ -380,7 +404,7 @@ jobs:
               attachments: [
                 {
                   color: 'good',
-                  title: '✅ Lingo Monitor RECOVERED — Plans & Catalog',
+                  title: '✅ Lingo Monitor RECOVERED — FR Acrobat pages',
                   text: `Previous run failed; this scheduled run succeeded.\nView run: ${runUrl}`,
                   footer: 'adobecom/signoff',
                 },
