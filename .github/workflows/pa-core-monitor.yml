@@ -302,12 +302,14 @@ jobs:
             https://api.github.com/repos/${{ github.repository }}/actions/workflows/analyze-logs.yml/dispatches \
             -d "{\"ref\":\"${{ github.ref_name }}\",\"inputs\":{\"run_url\":\"${RUN_URL}\",\"jira_issue_key\":\"\",\"jira_project\":\"${{ steps.jira-routing.outputs.project }}\",\"jira_assignee\":\"${{ steps.jira-routing.outputs.assignee }}\",\"jira_cc\":\"${{ steps.jira-routing.outputs.cc }}\",\"jira_team\":\"${{ steps.jira-routing.outputs.team }}\",\"slack_channel_jira\":\"#acom-commerce-alerts\",\"slack_channel_alert\":\"#acom-commerce-alerts\"}}"
 
-      # Replaces the old raw-curl heredoc step. That step interpolated the multi-line
-      # error detail straight into a hand-built JSON body, so any real failure produced
-      # invalid JSON, Slack answered 400, and — with no --fail on curl — the step exited 0:
-      # failure alerts vanished silently. This version builds the payload with
-      # JSON.stringify (safe escaping for any detail text) and fails the step loudly if
-      # the webhook rejects it. Channel, username, title, faulty-mode behavior unchanged.
+      # Replaces the old raw-curl + heredoc step. That step interpolated the multi-line
+      # error detail straight into a hand-built JSON body; raw newlines inside a JSON
+      # string are invalid, so on any real failure Slack answered 400 — and with no
+      # --fail on curl the step exited 0, so failed monitors could go completely
+      # unannounced while the job still looked green. This version builds the payload
+      # with JSON.stringify (safe escaping for any detail text) and fails the step
+      # loudly if the webhook rejects it. Channel, username, title, and faulty-mode
+      # behavior are unchanged.
       - name: Slack — Failure + CSO recommendation
         if: steps.should-run.outputs.skip != 'true' && failure()
         uses: actions/github-script@v7
@@ -327,7 +329,6 @@ jobs:
             const faultyLabel = faulty ? ' [Known Faulty]' : '';
             const faultyNote = faulty ? '\n⚠️ Running in FAULTY MODE - Known issue, reduced alerting.' : '';
             const detail = process.env.ERROR_DETAIL || 'No structured error report found — check CI logs.';
-
             const text = [
               `URL: ${process.env.TEST_URL_VAL}`,
               '',
@@ -337,7 +338,6 @@ jobs:
               '',
               `View run: ${process.env.RUN_URL}`,
             ].join('\n');
-
             const payload = {
               channel: '#loot-loaders-tests',
               username: 'PA Core Monitor',
@@ -352,14 +352,14 @@ jobs:
                 },
               ],
             };
-
             const res = await fetch(process.env.SLACK_WEBHOOK, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(payload),
             });
             if (!res.ok) {
-              core.setFailed(`Slack webhook rejected the failure alert: HTTP ${res.status} ${await res.text()}`);
+              // Fail loudly — the old raw-curl step exited 0 on a rejected payload.
+              core.setFailed(`Slack webhook rejected the failure alert: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
             }
 
   # One Slack when scheduled monitors succeed after a failed completed run (avoids N matrix posts).
